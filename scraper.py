@@ -40,7 +40,9 @@ DEFAULT_LOCALE = "sv-SE"
 DEFAULT_TOUCHPOINT = "mobile"
 DEFAULT_VIEW_ID = "production"
 BESTSELLERS_PAGE_REF = "bestsellers"
-BESTSELLERS_LIMIT = 40
+BESTSELLERS_LIMIT = 140
+HTTP_MAX_RETRIES = 3
+RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PRESENT_CUSTOM = (
     "allcategories|color_name|features_name|fit_name|gender_name|isdead|"
     "labeltext_name|googleanalyticsname|ratingcount|totalcolorcount|"
@@ -121,44 +123,136 @@ def _elevate_query_params(
         params.update(extra)
     return params
 
-def _extract_product_keys(payload: Any) -> list[str]:
+
+def _request_with_retries(
+    session: cloudscraper.CloudScraper,
+    method: str,
+    url: str,
+    *,
+    max_retries: int = HTTP_MAX_RETRIES,
+    **kwargs: Any,
+):
     """
-    Walk the landing-page JSON and collect unique product keys safely.
+    HTTP helper with retries for transient failures (429 / 5xx / network errors).
 
-    Elevate responses nest products under primaryList / recommendationLists;
-    we never assume a fixed path and use .get() throughout.
+    Keeps a full ~140-product run from aborting on a single flaky response.
+    Does not retry permanent client errors (e.g. 400/404).
     """
-    keys: list[str] = []
-    seen: set[str] = set()
+    last_error: Exception | None = None
 
-    def consider(obj: Any) -> None:
-        if not isinstance(obj, dict):
-            return
-        # Common Elevate identifiers for a product card.
-        key = obj.get("key") or obj.get("productKey")
-        if isinstance(key, str) and key and key not in seen:
-            # Prefer product-level keys; skip empty / whitespace.
-            seen.add(key)
-            keys.append(key)
+    for attempt in range(max_retries):
+        try:
+            response = session.request(method, url, timeout=60, **kwargs)
+            if response.status_code in RETRYABLE_STATUS_CODES:
+                wait = (2**attempt) + random.uniform(1.0, 3.0)
+                logger.warning(
+                    "Retryable HTTP %s for %s %s (attempt %d/%d); sleeping %.1fs",
+                    response.status_code,
+                    method.upper(),
+                    url.split("?", 1)[0],
+                    attempt + 1,
+                    max_retries,
+                    wait,
+                )
+                if attempt >= max_retries - 1:
+                    response.raise_for_status()
+                time.sleep(wait)
+                continue
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            # Permanent client errors should fail immediately.
+            if status is not None and status not in RETRYABLE_STATUS_CODES:
+                raise
+            last_error = exc
+            if attempt >= max_retries - 1:
+                break
+            wait = (2**attempt) + random.uniform(1.0, 3.0)
+            logger.warning(
+                "Request error on %s %s (attempt %d/%d): %s; sleeping %.1fs",
+                method.upper(),
+                url.split("?", 1)[0],
+                attempt + 1,
+                max_retries,
+                exc,
+                wait,
+            )
+            time.sleep(wait)
 
-    def walk(node: Any) -> None:
-        if isinstance(node, dict):
-            # Product list containers typically expose a "products" array.
-            products = node.get("products")
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError(f"Request failed after {max_retries} attempts: {method} {url}")
+
+
+def _product_key_from_card(obj: Any) -> str | None:
+    """Safely read a product/color key from a product or productGroup card."""
+    if not isinstance(obj, dict):
+        return None
+    key = obj.get("key") or obj.get("productKey")
+    if isinstance(key, str) and key:
+        return key
+    return None
+
+
+def _extract_bestseller_keys(payload: Any, limit: int) -> list[str]:
+    """
+    Extract ranked bestsellers from primaryList only (not recommendationLists).
+
+    RevolutionRace returns primaryList.productGroups (one card per bestseller).
+    Each group holds color products; product-page requires a color-level key
+    (e.g. 10005_2001), so we take the first product key in each group.
+    """
+    if not isinstance(payload, dict):
+        return []
+
+    primary = payload.get("primaryList")
+    if not isinstance(primary, dict):
+        logger.warning("Bestsellers payload missing primaryList")
+        return []
+
+    # Elevate RR shape: productGroups[].products[]
+    product_groups = primary.get("productGroups")
+    if isinstance(product_groups, list) and product_groups:
+        keys: list[str] = []
+        seen: set[str] = set()
+        for group in product_groups:
+            if not isinstance(group, dict):
+                continue
+            products = group.get("products")
+            chosen: str | None = None
             if isinstance(products, list):
                 for product in products:
-                    consider(product)
-                    # Nested variants / productGroup may also carry keys.
-                    if isinstance(product, dict):
-                        walk(product.get("variants"))
-                        walk(product.get("productGroup"))
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
+                    chosen = _product_key_from_card(product)
+                    if chosen:
+                        break
+            # Fallback: rarely usable group key (often rejected by product-page).
+            if not chosen:
+                chosen = _product_key_from_card(group)
+            if chosen and chosen not in seen:
+                seen.add(chosen)
+                keys.append(chosen)
+            if len(keys) >= limit:
+                break
+        return keys
 
-    walk(payload)
+    # Fallback shape used by some Elevate templates.
+    products = primary.get("products")
+    if not isinstance(products, list):
+        logger.warning(
+            "Bestsellers primaryList missing productGroups/products arrays"
+        )
+        return []
+
+    keys = []
+    seen = set()
+    for product in products:
+        key = _product_key_from_card(product)
+        if key and key not in seen:
+            seen.add(key)
+            keys.append(key)
+        if len(keys) >= limit:
+            break
     return keys
 
 
@@ -431,8 +525,7 @@ def fetch_bestsellers_product_ids(
         BESTSELLERS_LIMIT,
     )
 
-    response = session.get(url, timeout=60)
-    response.raise_for_status()
+    response = _request_with_retries(session, "GET", url)
 
     try:
         payload = response.json()
@@ -440,8 +533,18 @@ def fetch_bestsellers_product_ids(
         logger.error("Bestsellers response was not valid JSON")
         return []
 
-    product_ids = _extract_product_keys(payload)
-    logger.info("Found %d unique product IDs on bestsellers", len(product_ids))
+    product_ids = _extract_bestseller_keys(payload, BESTSELLERS_LIMIT)
+    logger.info(
+        "Bestsellers from primaryList: %d (limit=%d)",
+        len(product_ids),
+        BESTSELLERS_LIMIT,
+    )
+    if len(product_ids) < BESTSELLERS_LIMIT:
+        logger.warning(
+            "primaryList returned fewer products than limit (%d < %d)",
+            len(product_ids),
+            BESTSELLERS_LIMIT,
+        )
     return product_ids
 
 
@@ -465,8 +568,7 @@ def fetch_product_stock(
     url = f"{API_BASE_URL}{PRODUCT_PAGE_PATH}?{urlencode(params)}"
     body = {"productGroup": {"include": True}}
 
-    response = session.post(url, json=body, timeout=60)
-    response.raise_for_status()
+    response = _request_with_retries(session, "POST", url, json=body)
 
     try:
         payload = response.json()
