@@ -31,3 +31,6 @@ ALTER TABLE product_stock_current
 
 ALTER TABLE product_stock_history
     ADD COLUMN IF NOT EXISTS price_after_discount NUMERIC;
+
+-- Bulk upsert RPC (delta history in one round-trip). See migrate_upsert_stock_batch.sql.
+-- Recreate via: supabase db query --linked -f migrate_upsert_stock_batch.sql

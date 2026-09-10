@@ -16,7 +16,7 @@ from urllib.parse import urlencode
 
 import cloudscraper
 
-from db import upsert_stock
+from db import upsert_stock_batch
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,7 +40,7 @@ DEFAULT_LOCALE = "sv-SE"
 DEFAULT_TOUCHPOINT = "mobile"
 DEFAULT_VIEW_ID = "production"
 BESTSELLERS_PAGE_REF = "bestsellers"
-BESTSELLERS_LIMIT = 140
+BESTSELLERS_LIMIT = 800
 HTTP_MAX_RETRIES = 3
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PRESENT_CUSTOM = (
@@ -613,6 +613,7 @@ def scrape_revolutionrace() -> None:
     success = 0
     skipped = 0
     failed = 0
+    pending_rows: list[dict] = []
 
     for index, product_key in enumerate(product_ids):
         try:
@@ -632,16 +633,18 @@ def scrape_revolutionrace() -> None:
                         "Missing sellingPrice for productKey=%s — saving stock without price",
                         product_key,
                     )
-                upsert_stock(
-                    sku=product_key,
-                    store_name=STORE_NAME,
-                    url=product_url,
-                    new_stock=stock,
-                    price_after_discount=price,
+                pending_rows.append(
+                    {
+                        "sku": product_key,
+                        "store_name": STORE_NAME,
+                        "url": product_url,
+                        "stock_level": stock,
+                        "price_after_discount": price,
+                    }
                 )
                 success += 1
                 logger.info(
-                    "Upserted %s stock=%s price=%s (%d/%d)",
+                    "Queued %s stock=%s price=%s (%d/%d)",
                     product_key,
                     stock,
                     price,
@@ -661,6 +664,20 @@ def scrape_revolutionrace() -> None:
             logger.debug("Sleeping %.2fs before next product", delay)
             time.sleep(delay)
 
+    if pending_rows:
+        try:
+            result = upsert_stock_batch(pending_rows)
+            logger.info(
+                "RevolutionRace DB batch: upserted=%s history=%s rows=%d",
+                result.get("upserted"),
+                result.get("history_written"),
+                len(pending_rows),
+            )
+        except Exception:
+            failed += len(pending_rows)
+            success = 0
+            logger.exception("Failed bulk upsert for RevolutionRace")
+
     logger.info(
         "RevolutionRace done: success=%d skipped=%d failed=%d total=%d",
         success,
@@ -677,9 +694,10 @@ def scrape_rugvista() -> None:
 
 
 def scrape_vuxen() -> None:
-    """Placeholder for future Vuxen stock scraper."""
-    logger.info("scrape_vuxen: not implemented yet")
-    pass
+    """Scrape Vuxen.se bestsellers-per-category into Supabase + CSV."""
+    from vuxen import scrape_vuxen_catalog
+
+    scrape_vuxen_catalog()
 
 
 def main() -> None:

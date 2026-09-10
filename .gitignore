@@ -31,3 +31,7 @@ Thumbs.db
 # Supabase CLI local link state
 .supabase/
 supabase/.temp/
+
+# Scraper CSV exports
+data/
+*.csv

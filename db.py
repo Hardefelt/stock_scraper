@@ -1,8 +1,8 @@
 """
 Database layer for stock monitoring with delta storage.
 
-Uses the supabase-python client. History rows are written when a SKU is new,
-or when stock_level or price_after_discount has changed.
+Preferred path: upsert_stock_batch() → Postgres RPC upsert_stock_batch(jsonb)
+so one scrape run does a handful of DB round-trips instead of 2–3 per SKU.
 """
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from typing import Any, Sequence, TypedDict
 
 from dotenv import load_dotenv
 from supabase import Client, create_client
@@ -22,6 +23,9 @@ logger = logging.getLogger(__name__)
 _client: Client | None = None
 _schema_checked: bool = False
 
+# Keep RPC payloads modest (PostgREST / statement size).
+DEFAULT_BATCH_SIZE = 200
+
 MISSING_PRICE_COLUMN_SQL = """
 ALTER TABLE product_stock_current
     ADD COLUMN IF NOT EXISTS price_after_discount NUMERIC;
@@ -29,6 +33,20 @@ ALTER TABLE product_stock_current
 ALTER TABLE product_stock_history
     ADD COLUMN IF NOT EXISTS price_after_discount NUMERIC;
 """.strip()
+
+MISSING_RPC_SQL = (
+    "Kör migrate_upsert_stock_batch.sql i Supabase SQL Editor "
+    "(eller: supabase db query --linked -f migrate_upsert_stock_batch.sql)."
+)
+
+
+class StockRecord(TypedDict, total=False):
+    sku: str
+    store_name: str
+    url: str
+    stock_level: int
+    price_after_discount: float | int | None
+    last_checked: str
 
 
 def get_supabase_client() -> Client:
@@ -101,6 +119,109 @@ def _prices_differ(old: Decimal | None, new: Decimal | None) -> bool:
     return old != new
 
 
+def _normalize_record(record: dict[str, Any], *, now_iso: str) -> dict[str, Any] | None:
+    sku = record.get("sku")
+    store_name = record.get("store_name")
+    url = record.get("url")
+    stock = record.get("stock_level")
+    if not isinstance(sku, str) or not sku.strip():
+        return None
+    if not isinstance(store_name, str) or not store_name.strip():
+        return None
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        stock_int = int(stock)
+    except (TypeError, ValueError):
+        return None
+
+    price = _to_decimal(record.get("price_after_discount"))
+    return {
+        "sku": sku.strip(),
+        "store_name": store_name.strip(),
+        "url": url.strip(),
+        "stock_level": stock_int,
+        "price_after_discount": float(price) if price is not None else None,
+        "last_checked": record.get("last_checked") or now_iso,
+    }
+
+
+def _chunked(items: Sequence[Any], size: int) -> list[Sequence[Any]]:
+    return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def upsert_stock_batch(
+    records: Sequence[dict[str, Any]],
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> dict[str, int]:
+    """
+    Bulk upsert current stock/price and append history only on change.
+
+    Uses the Postgres function upsert_stock_batch(jsonb) via RPC so delta
+    comparison happens on the database server in one round-trip per chunk.
+    """
+    if not records:
+        return {"upserted": 0, "history_written": 0}
+
+    ensure_schema()
+    client = get_supabase_client()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    payload: list[dict[str, Any]] = []
+    seen_skus: set[str] = set()
+    for raw in records:
+        normalized = _normalize_record(raw, now_iso=now_iso)
+        if normalized is None:
+            continue
+        sku = normalized["sku"]
+        # Last write wins if the same SKU appears twice in one scrape.
+        if sku in seen_skus:
+            payload = [row for row in payload if row["sku"] != sku]
+        seen_skus.add(sku)
+        payload.append(normalized)
+
+    if not payload:
+        return {"upserted": 0, "history_written": 0}
+
+    upserted = 0
+    history_written = 0
+
+    for chunk in _chunked(payload, max(1, batch_size)):
+        try:
+            response = client.rpc(
+                "upsert_stock_batch",
+                {"items": list(chunk)},
+            ).execute()
+        except Exception as exc:
+            message = str(exc)
+            if "upsert_stock_batch" in message or "PGRST202" in message or "42883" in message:
+                raise RuntimeError(
+                    "Database saknar RPC-funktionen upsert_stock_batch. "
+                    f"{MISSING_RPC_SQL}"
+                ) from exc
+            raise
+
+        data = response.data
+        if isinstance(data, dict):
+            upserted += int(data.get("upserted") or 0)
+            history_written += int(data.get("history_written") or 0)
+        elif isinstance(data, list) and data and isinstance(data[0], dict):
+            upserted += int(data[0].get("upserted") or 0)
+            history_written += int(data[0].get("history_written") or 0)
+        else:
+            upserted += len(chunk)
+
+        logger.info(
+            "Batch upsert chunk size=%d (running totals upserted=%d history=%d)",
+            len(chunk),
+            upserted,
+            history_written,
+        )
+
+    return {"upserted": upserted, "history_written": history_written}
+
+
 def upsert_stock(
     sku: str,
     store_name: str,
@@ -109,75 +230,23 @@ def upsert_stock(
     price_after_discount: float | int | Decimal | None = None,
 ) -> None:
     """
-    Upsert current stock/price and append history only on change.
+    Upsert a single SKU (thin wrapper around upsert_stock_batch).
 
-    1. Read current stock_level and price_after_discount for the SKU (if any).
-    2. Always upsert product_stock_current (FK-safe ordering).
-    3. If the row was missing OR stock/price changed, insert into history
-       (including price_after_discount so each history row records the
-       customer-facing sale price at that time).
+    Prefer upsert_stock_batch() from scrapers to minimize API round-trips.
     """
-    ensure_schema()
-    client = get_supabase_client()
-    now_iso = datetime.now(timezone.utc).isoformat()
-    new_price = _to_decimal(price_after_discount)
-    new_price_value: float | None = float(new_price) if new_price is not None else None
-
-    # Fetch existing snapshot (empty list if the SKU has never been seen).
-    # Avoid maybe_single(): some supabase-py versions return None when 0 rows.
-    response = (
-        client.table("product_stock_current")
-        .select("stock_level,price_after_discount")
-        .eq("sku", sku)
-        .limit(1)
-        .execute()
-    )
-    rows = response.data or []
-    existing = rows[0] if rows else None
-
-    old_stock: int | None = None
-    old_price: Decimal | None = None
-    if isinstance(existing, dict):
-        raw_stock = existing.get("stock_level")
-        if raw_stock is not None:
-            old_stock = int(raw_stock)
-        old_price = _to_decimal(existing.get("price_after_discount"))
-
-    # Always refresh the current snapshot first so history FK can reference sku.
-    client.table("product_stock_current").upsert(
-        {
-            "sku": sku,
-            "store_name": store_name,
-            "url": url,
-            "stock_level": new_stock,
-            "price_after_discount": new_price_value,
-            "last_checked": now_iso,
-        }
-    ).execute()
-
-    stock_changed = old_stock is None or old_stock != new_stock
-    price_changed = _prices_differ(old_price, new_price)
-
-    if stock_changed or price_changed:
-        client.table("product_stock_history").insert(
+    result = upsert_stock_batch(
+        [
             {
                 "sku": sku,
+                "store_name": store_name,
+                "url": url,
                 "stock_level": new_stock,
-                "price_after_discount": new_price_value,
+                "price_after_discount": (
+                    float(price_after_discount)
+                    if isinstance(price_after_discount, Decimal)
+                    else price_after_discount
+                ),
             }
-        ).execute()
-        logger.info(
-            "History written for sku=%s (stock %s->%s, price %s->%s)",
-            sku,
-            old_stock,
-            new_stock,
-            old_price,
-            new_price,
-        )
-    else:
-        logger.debug(
-            "No stock/price change for sku=%s (stock=%s, price=%s)",
-            sku,
-            new_stock,
-            new_price,
-        )
+        ]
+    )
+    logger.debug("Single upsert_stock result=%s", result)
