@@ -1,13 +1,19 @@
 """
 Main stock scraper entrypoint.
 
-Currently implements RevolutionRace (Apptus / Voyado Elevate storefront API).
-Rugvista and Vuxen are modular placeholders for future scrapers.
+Stores are selected via env SCRAPE_STORES (comma-separated).
+Default: revolutionrace only (cheap for GitHub Actions).
+
+Examples:
+  SCRAPE_STORES=revolutionrace
+  SCRAPE_STORES=revolutionrace,vuxen
+  SCRAPE_STORES=vuxen
 """
 
 from __future__ import annotations
 
 import logging
+import os
 import random
 import time
 import uuid
@@ -40,7 +46,10 @@ DEFAULT_LOCALE = "sv-SE"
 DEFAULT_TOUCHPOINT = "mobile"
 DEFAULT_VIEW_ID = "production"
 BESTSELLERS_PAGE_REF = "bestsellers"
-BESTSELLERS_LIMIT = 800
+# Override with env BESTSELLERS_LIMIT if needed (keeps Actions flexible/cheap).
+BESTSELLERS_LIMIT = int(os.environ.get("BESTSELLERS_LIMIT", "800"))
+# Flush DB every N queued rows so a mid-run failure does not lose everything.
+DB_FLUSH_EVERY = int(os.environ.get("DB_FLUSH_EVERY", "100"))
 HTTP_MAX_RETRIES = 3
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PRESENT_CUSTOM = (
@@ -615,6 +624,25 @@ def scrape_revolutionrace() -> None:
     failed = 0
     pending_rows: list[dict] = []
 
+    def flush_pending(*, reason: str) -> None:
+        nonlocal pending_rows, failed
+        if not pending_rows:
+            return
+        try:
+            result = upsert_stock_batch(pending_rows)
+            logger.info(
+                "RevolutionRace DB flush (%s): upserted=%s history=%s rows=%d",
+                reason,
+                result.get("upserted"),
+                result.get("history_written"),
+                len(pending_rows),
+            )
+            pending_rows = []
+        except Exception:
+            failed += len(pending_rows)
+            logger.exception("Failed bulk upsert for RevolutionRace (%s)", reason)
+            pending_rows = []
+
     for index, product_key in enumerate(product_ids):
         try:
             stock, product_url, price = fetch_product_stock(
@@ -651,6 +679,8 @@ def scrape_revolutionrace() -> None:
                     index + 1,
                     len(product_ids),
                 )
+                if len(pending_rows) >= DB_FLUSH_EVERY:
+                    flush_pending(reason="chunk")
         except Exception:
             failed += 1
             logger.exception(
@@ -664,19 +694,7 @@ def scrape_revolutionrace() -> None:
             logger.debug("Sleeping %.2fs before next product", delay)
             time.sleep(delay)
 
-    if pending_rows:
-        try:
-            result = upsert_stock_batch(pending_rows)
-            logger.info(
-                "RevolutionRace DB batch: upserted=%s history=%s rows=%d",
-                result.get("upserted"),
-                result.get("history_written"),
-                len(pending_rows),
-            )
-        except Exception:
-            failed += len(pending_rows)
-            success = 0
-            logger.exception("Failed bulk upsert for RevolutionRace")
+    flush_pending(reason="final")
 
     logger.info(
         "RevolutionRace done: success=%d skipped=%d failed=%d total=%d",
@@ -700,11 +718,37 @@ def scrape_vuxen() -> None:
     scrape_vuxen_catalog()
 
 
+def _enabled_stores() -> set[str]:
+    """
+    Parse SCRAPE_STORES env (comma-separated).
+
+    Default is revolutionrace only so scheduled GitHub Actions stays cheap.
+    """
+    raw = os.environ.get("SCRAPE_STORES", "revolutionrace").strip().lower()
+    if not raw:
+        return {"revolutionrace"}
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
 def main() -> None:
-    """Run all configured store scrapers."""
-    scrape_revolutionrace()
-    scrape_rugvista()
-    scrape_vuxen()
+    """Run configured store scrapers (see SCRAPE_STORES)."""
+    stores = _enabled_stores()
+    logger.info("Enabled stores: %s", ", ".join(sorted(stores)) or "(none)")
+
+    if "revolutionrace" in stores:
+        scrape_revolutionrace()
+    else:
+        logger.info("Skipping RevolutionRace (not in SCRAPE_STORES)")
+
+    if "rugvista" in stores:
+        scrape_rugvista()
+    else:
+        logger.info("Skipping Rugvista (not in SCRAPE_STORES)")
+
+    if "vuxen" in stores:
+        scrape_vuxen()
+    else:
+        logger.info("Skipping Vuxen (not in SCRAPE_STORES)")
 
 
 if __name__ == "__main__":

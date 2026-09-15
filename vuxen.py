@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import os
 import random
 import re
 import time
@@ -31,8 +32,10 @@ HTTP_MAX_RETRIES = 3
 RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PAGE_SIZE = 500
 # Top N products per category (already sorted by popularity / Mest sålda).
-MAX_PER_CATEGORY = 100
+# Override with env VUXEN_MAX_PER_CATEGORY for cheaper manual Actions runs.
+MAX_PER_CATEGORY = int(os.environ.get("VUXEN_MAX_PER_CATEGORY", "100"))
 REQUEST_DELAY = (2.0, 5.0)
+DB_FLUSH_EVERY = int(os.environ.get("DB_FLUSH_EVERY", "100"))
 
 # Paths robots.txt disallows (and other non-catalog targets).
 DISALLOWED_PREFIXES = (
@@ -559,6 +562,25 @@ def scrape_vuxen_catalog() -> None:
     seen_skus: set[str] = set()
     pending_rows: list[dict] = []
 
+    def flush_pending(*, reason: str) -> None:
+        nonlocal pending_rows, failed
+        if not pending_rows:
+            return
+        try:
+            result = upsert_stock_batch(pending_rows)
+            logger.info(
+                "Vuxen DB flush (%s): upserted=%s history=%s rows=%d",
+                reason,
+                result.get("upserted"),
+                result.get("history_written"),
+                len(pending_rows),
+            )
+            pending_rows = []
+        except Exception:
+            failed += len(pending_rows)
+            logger.exception("Failed bulk upsert for Vuxen (%s)", reason)
+            pending_rows = []
+
     for index, product_url in enumerate(product_urls):
         try:
             sku, price, stock, abs_url = fetch_product_details(session, product_url)
@@ -605,6 +627,8 @@ def scrape_vuxen_catalog() -> None:
                     index + 1,
                     len(product_urls),
                 )
+                if len(pending_rows) >= DB_FLUSH_EVERY:
+                    flush_pending(reason="chunk")
         except Exception:
             failed += 1
             logger.exception(
@@ -615,19 +639,7 @@ def scrape_vuxen_catalog() -> None:
         if index < len(product_urls) - 1:
             _polite_sleep()
 
-    if pending_rows:
-        try:
-            result = upsert_stock_batch(pending_rows)
-            logger.info(
-                "Vuxen DB batch: upserted=%s history=%s rows=%d",
-                result.get("upserted"),
-                result.get("history_written"),
-                len(pending_rows),
-            )
-        except Exception:
-            failed += len(pending_rows)
-            success = 0
-            logger.exception("Failed bulk upsert for Vuxen")
+    flush_pending(reason="final")
 
     logger.info(
         "Vuxen done: success=%d skipped=%d failed=%d products=%d categories=%d csv=%s",

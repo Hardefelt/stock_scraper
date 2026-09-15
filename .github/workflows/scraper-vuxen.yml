@@ -1,0 +1,41 @@
+name: Stock Scraper (Vuxen manual)
+
+# Expensive full/partial Vuxen scrape — run only when you explicitly need it.
+on:
+  workflow_dispatch:
+    inputs:
+      max_per_category:
+        description: "Max products per category (popularity-sorted)"
+        required: false
+        default: "50"
+
+concurrency:
+  group: stock-scraper-vuxen
+  cancel-in-progress: true
+
+jobs:
+  scrape-vuxen:
+    runs-on: ubuntu-latest
+    # Still long; keep a hard cap so a forgotten run cannot burn unlimited minutes.
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run Vuxen scraper
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+          SCRAPE_STORES: vuxen
+          VUXEN_MAX_PER_CATEGORY: ${{ github.event.inputs.max_per_category || '50' }}
+        run: python scraper.py
