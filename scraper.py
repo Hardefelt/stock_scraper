@@ -47,7 +47,7 @@ DEFAULT_TOUCHPOINT = "mobile"
 DEFAULT_VIEW_ID = "production"
 BESTSELLERS_PAGE_REF = "bestsellers"
 # Override with env BESTSELLERS_LIMIT if needed (keeps Actions flexible/cheap).
-BESTSELLERS_LIMIT = int(os.environ.get("BESTSELLERS_LIMIT", "800"))
+BESTSELLERS_LIMIT = int(os.environ.get("BESTSELLERS_LIMIT", "600"))
 # Flush DB every N queued rows so a mid-run failure does not lose everything.
 DB_FLUSH_EVERY = int(os.environ.get("DB_FLUSH_EVERY", "100"))
 HTTP_MAX_RETRIES = 3

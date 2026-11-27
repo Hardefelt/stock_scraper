@@ -13,7 +13,7 @@ on:
       bestsellers_limit:
         description: "RevolutionRace bestsellers limit"
         required: false
-        default: "800"
+        default: "600"
 
 concurrency:
   group: stock-scraper
