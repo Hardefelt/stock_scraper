@@ -24,6 +24,7 @@ from urllib.parse import urlencode
 import cloudscraper
 
 from db import upsert_stock_batch
+from scrapers.errors import ScrapeError
 from scrapers.transports.common import RateLimiter, fetch, make_session
 
 logging.basicConfig(
@@ -87,10 +88,6 @@ API_HEADERS = {
 def _new_elevate_keys() -> tuple[str, str]:
     """Generate fresh Elevate customerKey / sessionKey for this run."""
     return str(uuid.uuid4()), str(uuid.uuid4())
-
-
-class ScrapeError(RuntimeError):
-    """A store run produced no usable result. Makes the process exit 1."""
 
 
 def _create_session() -> cloudscraper.CloudScraper:

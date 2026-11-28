@@ -12,9 +12,9 @@ import csv
 import json
 import logging
 import os
-import random
 import re
-import time
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -23,18 +23,21 @@ from urllib.parse import urljoin, urlparse, urlencode
 import cloudscraper
 
 from db import upsert_stock_batch
+from scrapers.errors import ScrapeError
+from scrapers.transports.common import RateLimiter, fetch, make_session
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://www.vuxen.se"
 STORE_NAME = "Vuxen"
-HTTP_MAX_RETRIES = 3
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PAGE_SIZE = 500
 # Top N products per category (already sorted by popularity / Mest sålda).
 # Override with env VUXEN_MAX_PER_CATEGORY for cheaper manual Actions runs.
 MAX_PER_CATEGORY = int(os.environ.get("VUXEN_MAX_PER_CATEGORY", "100"))
 REQUEST_DELAY = (2.0, 5.0)
+# Every request (listing + PDP) waits on this limiter: min spacing + jitter.
+_LIMITER = RateLimiter(REQUEST_DELAY[0], jitter=REQUEST_DELAY[1] - REQUEST_DELAY[0])
+VUXEN_WORKERS = max(1, int(os.environ.get("VUXEN_WORKERS", "2")))
 DB_FLUSH_EVERY = int(os.environ.get("DB_FLUSH_EVERY", "100"))
 
 # Paths robots.txt disallows (and other non-catalog targets).
@@ -74,12 +77,8 @@ XHR_HEADERS = {
 
 
 def _create_session() -> cloudscraper.CloudScraper:
-    """Create a cloudscraper session that can bypass common bot challenges."""
-    session = cloudscraper.create_scraper(
-        browser={"browser": "chrome", "platform": "windows", "mobile": False}
-    )
-    session.headers.update(BROWSER_HEADERS)
-    return session
+    """Create the HTTP session via the shared transport."""
+    return make_session(BROWSER_HEADERS)
 
 
 def _warm_session(session: cloudscraper.CloudScraper) -> str:
@@ -99,65 +98,14 @@ def _warm_session(session: cloudscraper.CloudScraper) -> str:
     return response.text
 
 
-def _polite_sleep() -> None:
-    delay = random.uniform(*REQUEST_DELAY)
-    logger.debug("Sleeping %.2fs", delay)
-    time.sleep(delay)
-
-
 def _request_with_retries(
     session: cloudscraper.CloudScraper,
     method: str,
     url: str,
-    *,
-    max_retries: int = HTTP_MAX_RETRIES,
     **kwargs: Any,
 ):
-    """HTTP helper with retries for transient 429/5xx / network errors."""
-    last_error: Exception | None = None
-
-    for attempt in range(max_retries):
-        try:
-            response = session.request(method, url, timeout=90, **kwargs)
-            if response.status_code in RETRYABLE_STATUS_CODES:
-                wait = (2**attempt) + random.uniform(1.0, 3.0)
-                logger.warning(
-                    "Retryable HTTP %s for %s %s (attempt %d/%d); sleeping %.1fs",
-                    response.status_code,
-                    method.upper(),
-                    url.split("?", 1)[0],
-                    attempt + 1,
-                    max_retries,
-                    wait,
-                )
-                if attempt >= max_retries - 1:
-                    response.raise_for_status()
-                time.sleep(wait)
-                continue
-            response.raise_for_status()
-            return response
-        except Exception as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            if status is not None and status not in RETRYABLE_STATUS_CODES:
-                raise
-            last_error = exc
-            if attempt >= max_retries - 1:
-                break
-            wait = (2**attempt) + random.uniform(1.0, 3.0)
-            logger.warning(
-                "Request error on %s %s (attempt %d/%d): %s; sleeping %.1fs",
-                method.upper(),
-                url.split("?", 1)[0],
-                attempt + 1,
-                max_retries,
-                exc,
-                wait,
-            )
-            time.sleep(wait)
-
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError(f"Request failed after {max_retries} attempts: {method} {url}")
+    """All Vuxen HTTP goes through the shared transport and rate limiter."""
+    return fetch(session, method, url, limiter=_LIMITER, **kwargs)
 
 
 def _absolute_url(path_or_url: str) -> str:
@@ -370,7 +318,6 @@ def fetch_category_products_by_popularity(
             break
 
         skip += PAGE_SIZE
-        _polite_sleep()
 
     return ordered_urls[:limit]
 
@@ -487,36 +434,51 @@ def _write_csv_row(csv_path: Path, row: dict[str, Any], *, write_header: bool) -
         writer.writerow(row)
 
 
-def scrape_vuxen_catalog() -> None:
+_thread_local = threading.local()
+
+
+def _worker_session(base: cloudscraper.CloudScraper) -> cloudscraper.CloudScraper:
+    """One session per pool thread, seeded with the warmed cookies."""
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = _create_session()
+        session.cookies.update(base.cookies)
+        _thread_local.session = session
+    return session
+
+
+def scrape_vuxen_catalog() -> dict[str, int]:
     """
     Vuxen scrape: top MAX_PER_CATEGORY products per leaf category (by popularity)
     → PDP details → Supabase + CSV.
+
+    PDP requests run on a small thread pool behind the shared rate limiter.
+    CSV and DB writes stay on the main thread. Raises ScrapeError when the
+    run cannot produce a result or stores nothing.
     """
     logger.info(
-        "Starting Vuxen scrape (max %d products per category)",
+        "Starting Vuxen scrape (max %d products per category, workers=%d)",
         MAX_PER_CATEGORY,
+        VUXEN_WORKERS,
     )
     session = _create_session()
 
     try:
         homepage_html = _warm_session(session)
-    except Exception:
-        logger.exception("Failed to warm Vuxen session; aborting")
-        return
+    except Exception as exc:
+        raise ScrapeError(f"Vuxen: session warm-up failed: {exc}") from exc
 
     try:
         categories = discover_categories(session, homepage_html)
-    except Exception:
-        logger.exception("Failed to discover categories; aborting")
-        return
-
+    except Exception as exc:
+        raise ScrapeError(f"Vuxen: category discovery failed: {exc}") from exc
     if not categories:
-        logger.warning("No categories discovered; nothing to do")
-        return
+        raise ScrapeError("Vuxen: no categories discovered")
 
     # Collect unique product URLs in first-seen (popularity-preserving) order.
     product_urls: list[str] = []
     seen_urls: set[str] = set()
+    category_failures = 0
 
     for index, category_path in enumerate(categories):
         try:
@@ -538,36 +500,38 @@ def scrape_vuxen_catalog() -> None:
                 len(categories),
             )
         except Exception:
-            logger.exception(
-                "Error fetching category %s — continuing",
-                category_path,
-            )
+            category_failures += 1
+            logger.exception("Error fetching category %s — continuing", category_path)
 
-        if index < len(categories) - 1:
-            _polite_sleep()
-
+    if category_failures == len(categories):
+        raise ScrapeError("Vuxen: every category listing failed")
     if not product_urls:
-        logger.warning("No product URLs collected; nothing to do")
-        return
+        raise ScrapeError("Vuxen: no product URLs collected")
 
+    stats = {
+        "categories": len(categories),
+        "category_failures": category_failures,
+        "candidates": len(product_urls),
+        "stored": 0,
+        "skipped": 0,
+        "failed": 0,
+    }
     logger.info("Collected %d unique product URLs; fetching PDP details", len(product_urls))
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     csv_path = Path("data") / f"vuxen_stock_{stamp}.csv"
     header_needed = True
 
-    success = 0
-    skipped = 0
-    failed = 0
     seen_skus: set[str] = set()
     pending_rows: list[dict] = []
 
     def flush_pending(*, reason: str) -> None:
-        nonlocal pending_rows, failed
+        nonlocal pending_rows
         if not pending_rows:
             return
         try:
             result = upsert_stock_batch(pending_rows)
+            stats["stored"] += int(result.get("upserted", len(pending_rows)))
             logger.info(
                 "Vuxen DB flush (%s): upserted=%s history=%s rows=%d",
                 reason,
@@ -575,25 +539,34 @@ def scrape_vuxen_catalog() -> None:
                 result.get("history_written"),
                 len(pending_rows),
             )
-            pending_rows = []
         except Exception:
-            failed += len(pending_rows)
+            stats["failed"] += len(pending_rows)
             logger.exception("Failed bulk upsert for Vuxen (%s)", reason)
-            pending_rows = []
+        pending_rows = []
 
-    for index, product_url in enumerate(product_urls):
-        try:
-            sku, price, stock, abs_url = fetch_product_details(session, product_url)
+    def _fetch_one(product_url: str):
+        return fetch_product_details(_worker_session(session), product_url)
+
+    with ThreadPoolExecutor(max_workers=VUXEN_WORKERS) as pool:
+        futures = {pool.submit(_fetch_one, url): url for url in product_urls}
+        for done, future in enumerate(as_completed(futures), start=1):
+            product_url = futures[future]
+            try:
+                sku, price, stock, abs_url = future.result()
+            except Exception:
+                stats["failed"] += 1
+                logger.exception("Error processing product %s — continuing", product_url)
+                continue
 
             if stock is None:
                 logger.warning("Missing stockQuantity for %s — skipping", product_url)
-                skipped += 1
+                stats["skipped"] += 1
             elif not sku:
                 logger.warning("Missing sku for %s — skipping", product_url)
-                skipped += 1
+                stats["skipped"] += 1
             elif sku in seen_skus:
                 logger.debug("Duplicate sku=%s — skipping second URL", sku)
-                skipped += 1
+                stats["skipped"] += 1
             else:
                 seen_skus.add(sku)
                 pending_rows.append(
@@ -605,7 +578,6 @@ def scrape_vuxen_catalog() -> None:
                         "price_after_discount": price,
                     }
                 )
-                scraped_at = datetime.now(timezone.utc).isoformat()
                 _write_csv_row(
                     csv_path,
                     {
@@ -613,43 +585,31 @@ def scrape_vuxen_catalog() -> None:
                         "price_after_discount": price if price is not None else "",
                         "stock_level": stock,
                         "url": abs_url,
-                        "scraped_at": scraped_at,
+                        "scraped_at": datetime.now(timezone.utc).isoformat(),
                     },
                     write_header=header_needed,
                 )
                 header_needed = False
-                success += 1
                 logger.info(
                     "Queued %s stock=%s price=%s (%d/%d)",
                     sku,
                     stock,
                     price,
-                    index + 1,
+                    done,
                     len(product_urls),
                 )
                 if len(pending_rows) >= DB_FLUSH_EVERY:
                     flush_pending(reason="chunk")
-        except Exception:
-            failed += 1
-            logger.exception(
-                "Error processing product %s — continuing",
-                product_url,
-            )
-
-        if index < len(product_urls) - 1:
-            _polite_sleep()
 
     flush_pending(reason="final")
+    logger.info("Vuxen done: %s csv=%s", stats, csv_path if stats["stored"] else "(none)")
 
-    logger.info(
-        "Vuxen done: success=%d skipped=%d failed=%d products=%d categories=%d csv=%s",
-        success,
-        skipped,
-        failed,
-        len(product_urls),
-        len(categories),
-        csv_path if success else "(none)",
-    )
+    if stats["stored"] == 0:
+        raise ScrapeError(
+            f"Vuxen: 0 products stored (candidates={stats['candidates']}, "
+            f"failed={stats['failed']}, skipped={stats['skipped']})"
+        )
+    return stats
 
 
 if __name__ == "__main__":
