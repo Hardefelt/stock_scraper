@@ -9,7 +9,7 @@ c = create_client(url, key)
 # 1. Tables reachable + counts
 for t in ("product_stock_current", "product_stock_history"):
     try:
-        c.table(t).select("id").limit(1).execute()
+        c.table(t).select("*").limit(1).execute()
         print(f"table {t}: OK (reachable)")
     except Exception as e:
         print(f"table {t}: ERROR {e}")
