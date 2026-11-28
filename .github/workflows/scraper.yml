@@ -44,5 +44,5 @@ jobs:
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
           # Scheduled runs: revolutionrace only. Manual runs can enable vuxen.
           SCRAPE_STORES: ${{ github.event.inputs.scrape_stores || 'revolutionrace' }}
-          BESTSELLERS_LIMIT: ${{ github.event.inputs.bestsellers_limit || '800' }}
+          BESTSELLERS_LIMIT: ${{ github.event.inputs.bestsellers_limit || '600' }}
         run: python scraper.py

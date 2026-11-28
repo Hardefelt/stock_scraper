@@ -14,15 +14,17 @@ from __future__ import annotations
 
 import logging
 import os
-import random
-import time
+import sys
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 from urllib.parse import urlencode
 
 import cloudscraper
 
 from db import upsert_stock_batch
+from scrapers.transports.common import RateLimiter, fetch, make_session
 
 logging.basicConfig(
     level=logging.INFO,
@@ -47,11 +49,12 @@ DEFAULT_TOUCHPOINT = "mobile"
 DEFAULT_VIEW_ID = "production"
 BESTSELLERS_PAGE_REF = "bestsellers"
 # Override with env BESTSELLERS_LIMIT if needed (keeps Actions flexible/cheap).
-BESTSELLERS_LIMIT = int(os.environ.get("BESTSELLERS_LIMIT", "600"))
+BESTSELLERS_API_MAX_LIMIT = 600  # Apptus returns 400 for limit > 600
+BESTSELLERS_LIMIT = min(
+    int(os.environ.get("BESTSELLERS_LIMIT", "600")), BESTSELLERS_API_MAX_LIMIT
+)
 # Flush DB every N queued rows so a mid-run failure does not lose everything.
 DB_FLUSH_EVERY = int(os.environ.get("DB_FLUSH_EVERY", "100"))
-HTTP_MAX_RETRIES = 3
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 PRESENT_CUSTOM = (
     "allcategories|color_name|features_name|fit_name|gender_name|isdead|"
     "labeltext_name|googleanalyticsname|ratingcount|totalcolorcount|"
@@ -86,13 +89,13 @@ def _new_elevate_keys() -> tuple[str, str]:
     return str(uuid.uuid4()), str(uuid.uuid4())
 
 
+class ScrapeError(RuntimeError):
+    """A store run produced no usable result. Makes the process exit 1."""
+
+
 def _create_session() -> cloudscraper.CloudScraper:
-    """Create a cloudscraper session that can bypass common bot challenges."""
-    session = cloudscraper.create_scraper(
-        browser={"browser": "chrome", "platform": "windows", "mobile": False}
-    )
-    session.headers.update(API_HEADERS)
-    return session
+    """Create the HTTP session via the shared transport."""
+    return make_session(API_HEADERS)
 
 
 def _warm_session(session: cloudscraper.CloudScraper) -> None:
@@ -138,60 +141,11 @@ def _request_with_retries(
     method: str,
     url: str,
     *,
-    max_retries: int = HTTP_MAX_RETRIES,
+    limiter: RateLimiter | None = None,
     **kwargs: Any,
 ):
-    """
-    HTTP helper with retries for transient failures (429 / 5xx / network errors).
-
-    Keeps a full ~140-product run from aborting on a single flaky response.
-    Does not retry permanent client errors (e.g. 400/404).
-    """
-    last_error: Exception | None = None
-
-    for attempt in range(max_retries):
-        try:
-            response = session.request(method, url, timeout=60, **kwargs)
-            if response.status_code in RETRYABLE_STATUS_CODES:
-                wait = (2**attempt) + random.uniform(1.0, 3.0)
-                logger.warning(
-                    "Retryable HTTP %s for %s %s (attempt %d/%d); sleeping %.1fs",
-                    response.status_code,
-                    method.upper(),
-                    url.split("?", 1)[0],
-                    attempt + 1,
-                    max_retries,
-                    wait,
-                )
-                if attempt >= max_retries - 1:
-                    response.raise_for_status()
-                time.sleep(wait)
-                continue
-            response.raise_for_status()
-            return response
-        except Exception as exc:
-            status = getattr(getattr(exc, "response", None), "status_code", None)
-            # Permanent client errors should fail immediately.
-            if status is not None and status not in RETRYABLE_STATUS_CODES:
-                raise
-            last_error = exc
-            if attempt >= max_retries - 1:
-                break
-            wait = (2**attempt) + random.uniform(1.0, 3.0)
-            logger.warning(
-                "Request error on %s %s (attempt %d/%d): %s; sleeping %.1fs",
-                method.upper(),
-                url.split("?", 1)[0],
-                attempt + 1,
-                max_retries,
-                exc,
-                wait,
-            )
-            time.sleep(wait)
-
-    if last_error is not None:
-        raise last_error
-    raise RuntimeError(f"Request failed after {max_retries} attempts: {method} {url}")
+    """Thin wrapper kept for call-site stability; see scrapers/transports/common.py."""
+    return fetch(session, method, url, limiter=limiter, **kwargs)
 
 
 def _product_key_from_card(obj: Any) -> str | None:
@@ -513,6 +467,8 @@ def fetch_bestsellers_product_ids(
     session: cloudscraper.CloudScraper,
     customer_key: str,
     session_key: str,
+    *,
+    limiter: RateLimiter | None = None,
 ) -> list[str]:
     """
     Step 1: GET Apptus landing-page bestsellers and return unique product IDs.
@@ -534,7 +490,7 @@ def fetch_bestsellers_product_ids(
         BESTSELLERS_LIMIT,
     )
 
-    response = _request_with_retries(session, "GET", url)
+    response = _request_with_retries(session, "GET", url, limiter=limiter)
 
     try:
         payload = response.json()
@@ -562,6 +518,8 @@ def fetch_product_stock(
     product_key: str,
     customer_key: str,
     session_key: str,
+    *,
+    limiter: RateLimiter | None = None,
 ) -> tuple[int | None, str, float | None]:
     """
     Step 2: POST product-page for one productKey.
@@ -577,7 +535,7 @@ def fetch_product_stock(
     url = f"{API_BASE_URL}{PRODUCT_PAGE_PATH}?{urlencode(params)}"
     body = {"productGroup": {"include": True}}
 
-    response = _request_with_retries(session, "POST", url, json=body)
+    response = _request_with_retries(session, "POST", url, limiter=limiter, json=body)
 
     try:
         payload = response.json()
@@ -591,45 +549,61 @@ def fetch_product_stock(
     return stock, product_url, price
 
 
-def scrape_revolutionrace() -> None:
+_RR_WORKERS = max(1, int(os.environ.get("SCRAPE_WORKERS", "2")))
+_RR_MIN_INTERVAL = float(os.environ.get("SCRAPE_MIN_INTERVAL", "2.0"))
+_thread_local = threading.local()
+
+
+def _worker_session(base: cloudscraper.CloudScraper) -> cloudscraper.CloudScraper:
+    """One session per pool thread, seeded with the warmed cookies."""
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = _create_session()
+        session.cookies.update(base.cookies)
+        _thread_local.session = session
+    return session
+
+
+def scrape_revolutionrace() -> dict[str, int]:
     """
     Scrape RevolutionRace bestsellers and upsert stock into Supabase.
 
-    Robust against partial API shape changes: missing fields log a warning
-    and the loop continues. Per-product exceptions never abort the run.
+    Product detail requests run on a small thread pool; a shared RateLimiter
+    caps the request-start rate. Raises ScrapeError if nothing was stored.
     """
-    logger.info("Starting RevolutionRace scrape")
+    logger.info(
+        "Starting RevolutionRace scrape (workers=%d, min_interval=%.1fs)",
+        _RR_WORKERS,
+        _RR_MIN_INTERVAL,
+    )
     session = _create_session()
-
     try:
         _warm_session(session)
-    except Exception:
-        logger.exception("Failed to warm session; aborting RevolutionRace scrape")
-        return
+    except Exception as exc:
+        raise ScrapeError(f"RevolutionRace: session warm-up failed: {exc}") from exc
 
     customer_key, session_key = _new_elevate_keys()
+    limiter = RateLimiter(_RR_MIN_INTERVAL)
 
     try:
-        product_ids = fetch_bestsellers_product_ids(session, customer_key, session_key)
-    except Exception:
-        logger.exception("Failed to fetch bestsellers; aborting RevolutionRace scrape")
-        return
-
+        product_ids = fetch_bestsellers_product_ids(
+            session, customer_key, session_key, limiter=limiter
+        )
+    except Exception as exc:
+        raise ScrapeError(f"RevolutionRace: bestsellers fetch failed: {exc}") from exc
     if not product_ids:
-        logger.warning("No product IDs extracted from bestsellers; nothing to do")
-        return
+        raise ScrapeError("RevolutionRace: no product IDs in bestsellers response")
 
-    success = 0
-    skipped = 0
-    failed = 0
+    stats = {"candidates": len(product_ids), "stored": 0, "skipped": 0, "failed": 0}
     pending_rows: list[dict] = []
 
     def flush_pending(*, reason: str) -> None:
-        nonlocal pending_rows, failed
+        nonlocal pending_rows
         if not pending_rows:
             return
         try:
             result = upsert_stock_batch(pending_rows)
+            stats["stored"] += int(result.get("upserted", len(pending_rows)))
             logger.info(
                 "RevolutionRace DB flush (%s): upserted=%s history=%s rows=%d",
                 reason,
@@ -637,78 +611,74 @@ def scrape_revolutionrace() -> None:
                 result.get("history_written"),
                 len(pending_rows),
             )
-            pending_rows = []
         except Exception:
-            failed += len(pending_rows)
+            stats["failed"] += len(pending_rows)
             logger.exception("Failed bulk upsert for RevolutionRace (%s)", reason)
-            pending_rows = []
+        pending_rows = []
 
-    for index, product_key in enumerate(product_ids):
-        try:
-            stock, product_url, price = fetch_product_stock(
-                session, product_key, customer_key, session_key
-            )
+    def _fetch_one(product_key: str):
+        return fetch_product_stock(
+            _worker_session(session),
+            product_key,
+            customer_key,
+            session_key,
+            limiter=limiter,
+        )
+
+    with ThreadPoolExecutor(max_workers=_RR_WORKERS) as pool:
+        futures = {pool.submit(_fetch_one, key): key for key in product_ids}
+        for done, future in enumerate(as_completed(futures), start=1):
+            product_key = futures[future]
+            try:
+                stock, product_url, price = future.result()
+            except Exception:
+                stats["failed"] += 1
+                logger.exception("Error processing productKey=%s — continuing", product_key)
+                continue
 
             if stock is None:
+                logger.warning("Missing stock fields for productKey=%s — skipping", product_key)
+                stats["skipped"] += 1
+                continue
+            if price is None:
                 logger.warning(
-                    "Missing stock fields for productKey=%s — skipping",
+                    "Missing sellingPrice for productKey=%s — saving stock without price",
                     product_key,
                 )
-                skipped += 1
-            else:
-                if price is None:
-                    logger.warning(
-                        "Missing sellingPrice for productKey=%s — saving stock without price",
-                        product_key,
-                    )
-                pending_rows.append(
-                    {
-                        "sku": product_key,
-                        "store_name": STORE_NAME,
-                        "url": product_url,
-                        "stock_level": stock,
-                        "price_after_discount": price,
-                    }
-                )
-                success += 1
-                logger.info(
-                    "Queued %s stock=%s price=%s (%d/%d)",
-                    product_key,
-                    stock,
-                    price,
-                    index + 1,
-                    len(product_ids),
-                )
-                if len(pending_rows) >= DB_FLUSH_EVERY:
-                    flush_pending(reason="chunk")
-        except Exception:
-            failed += 1
-            logger.exception(
-                "Error processing productKey=%s — continuing",
-                product_key,
+            pending_rows.append(
+                {
+                    "sku": product_key,
+                    "store_name": STORE_NAME,
+                    "url": product_url,
+                    "stock_level": stock,
+                    "price_after_discount": price,
+                }
             )
-
-        # Polite delay between product calls to reduce blocking risk.
-        if index < len(product_ids) - 1:
-            delay = random.uniform(2.0, 5.0)
-            logger.debug("Sleeping %.2fs before next product", delay)
-            time.sleep(delay)
+            logger.info(
+                "Queued %s stock=%s price=%s (%d/%d)",
+                product_key,
+                stock,
+                price,
+                done,
+                len(product_ids),
+            )
+            if len(pending_rows) >= DB_FLUSH_EVERY:
+                flush_pending(reason="chunk")
 
     flush_pending(reason="final")
+    logger.info("RevolutionRace done: %s", stats)
 
-    logger.info(
-        "RevolutionRace done: success=%d skipped=%d failed=%d total=%d",
-        success,
-        skipped,
-        failed,
-        len(product_ids),
-    )
+    if stats["stored"] == 0:
+        raise ScrapeError(
+            f"RevolutionRace: 0 products stored (candidates={stats['candidates']}, "
+            f"failed={stats['failed']}, skipped={stats['skipped']})"
+        )
+    return stats
 
 
 def scrape_rugvista() -> None:
-    """Placeholder for future Rugvista stock scraper."""
-    logger.info("scrape_rugvista: not implemented yet")
-    pass
+    """Placeholder for future Rugvista stock scraper. Fails so it cannot look green."""
+    raise ScrapeError("Rugvista: not implemented yet")
 
 
 def scrape_vuxen() -> None:
@@ -730,25 +700,37 @@ def _enabled_stores() -> set[str]:
     return {part.strip() for part in raw.split(",") if part.strip()}
 
 
+KNOWN_STORES = {
+    "revolutionrace": scrape_revolutionrace,
+    "rugvista": scrape_rugvista,
+    "vuxen": scrape_vuxen,
+}
+
+
 def main() -> None:
-    """Run configured store scrapers (see SCRAPE_STORES)."""
+    """Run configured store scrapers (see SCRAPE_STORES). Exits 1 if any store fails."""
     stores = _enabled_stores()
     logger.info("Enabled stores: %s", ", ".join(sorted(stores)) or "(none)")
 
-    if "revolutionrace" in stores:
-        scrape_revolutionrace()
-    else:
-        logger.info("Skipping RevolutionRace (not in SCRAPE_STORES)")
+    failures: list[str] = []
+    for name in sorted(stores - set(KNOWN_STORES)):
+        logger.error("Unknown store in SCRAPE_STORES: %r", name)
+        failures.append(name)
 
-    if "rugvista" in stores:
-        scrape_rugvista()
-    else:
-        logger.info("Skipping Rugvista (not in SCRAPE_STORES)")
+    for name in sorted(stores & set(KNOWN_STORES)):
+        try:
+            KNOWN_STORES[name]()
+        except ScrapeError as exc:
+            logger.error("Store %s FAILED: %s", name, exc)
+            failures.append(name)
+        except Exception:
+            logger.exception("Store %s FAILED with unexpected error", name)
+            failures.append(name)
 
-    if "vuxen" in stores:
-        scrape_vuxen()
-    else:
-        logger.info("Skipping Vuxen (not in SCRAPE_STORES)")
+    if failures:
+        logger.error("Failed stores: %s", ", ".join(failures))
+        sys.exit(1)
+    logger.info("All enabled stores completed")
 
 
 if __name__ == "__main__":
